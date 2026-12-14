@@ -6,12 +6,14 @@
 
 ## 1. 每次刚开始学习（打开新环境要执行哪些命令）
 
-1. **连接 L4**：在 VS Code 按 `Cmd+Shift+P` → `Remote-SSH: Connect to Host...` → 选 `colab-l4`，打开 `/content/sglang`。（如果第一次冷启动超时，点 Retry 即可；或先在 Mac 终端跑 `colab new -s l4-dev --gpu L4` 再连。）
-2. **挂载 Google Drive（Mac 本地终端）**（用于复用 `hf_cache` 模型缓存和 `setup.sh`）：
+1. **创建 L4 运行时并挂载 Google Drive（Mac 本地终端）**（用于复用 `hf_cache` 模型缓存和 `setup.sh`）：
    ```bash
+   colab new -s l4-dev --gpu L4
    colab drivemount -s l4-dev
    ```
-   浏览器选同一 Google AI Ultra 账号点允许，回终端按回车。
+   看到 `[colab] Session READY.` 后执行挂载，浏览器选同一 Google AI Ultra 账号点允许，回终端按回车。
+   > **不要直接让 VS Code 冷启动自动建机或频繁点 Retry**：若遇 Colab 503/超时，容易在服务端残留 `[?]` 孤儿会话占满 GPU 配额，导致后续一直报 `412` 连不上。
+2. **VS Code 连接 L4**：在 VS Code 按 `Cmd+Shift+P` → `Remote-SSH: Connect to Host...` → 选 `colab-l4`，打开 `/content/sglang`。（`~/.ssh/config` 已配置 `ControlMaster` 连接复用与保活。）
 3. **一键恢复学习环境（Colab 远端终端）**：
    ```bash
    bash /content/drive/MyDrive/colab_sglang/setup.sh
@@ -21,6 +23,10 @@
    ```bash
    colab usage
    ```
+
+> **连接异常速查（Mac 本地终端）**：
+> - **一直连不上 / 报 `412`**：跑 `colab sessions`，若看到 `[?] gpu-l4-s-...` 孤儿会话，执行 `colab stop -s <endpoint>` 释放配额后再重新 `colab new -s l4-dev --gpu L4`。
+> - **报 `HTTP 429`（旧 SSH 通道未释放）**：执行 `colab ssh -s l4-dev --force` 清掉残留 SSH 会话后再连。
 
 ---
 
@@ -79,3 +85,34 @@
    ```bash
    git checkout study-v1.0.0
    ```
+---
+
+## 4. 源码学习路线（v1.0.0）
+
+> 调试启动：在 VS Code 按 `F5` 运行 `SGLang: Launch Server (Qwen2.5-0.5B, no CUDA graph)`，等终端打印 `The server is fired up and ready to roll!`（首次启动会 JIT 编译 FlashInfer 算子，需 1~3 分钟）后再发请求。
+
+### Day 1：打通单请求全链路 + 精读 `RadixCache`
+1. **触发一条最简请求（Colab 远端终端）**：
+   ```bash
+   curl http://127.0.0.1:30000/generate \
+     -H "Content-Type: application/json" \
+     -d '{"text": "The capital of France is", "sampling_params": {"max_new_tokens": 16}}'
+   ```
+2. **沿多进程 + ZMQ 主链路打断点走一遍（HTTP / TokenizerManager ⇄ Scheduler ⇄ DetokenizerManager）**：
+   - `python/sglang/launch_server.py`：拉起核心进程的入口
+   - `python/sglang/srt/entrypoints/http_server.py`：`/generate` 路由入口
+   - `python/sglang/srt/managers/tokenizer_manager.py`：`generate_request`（tokenize 并通过 ZMQ 发给 Scheduler）
+   - `python/sglang/srt/managers/scheduler.py`：`event_loop_normal` → `get_next_batch_to_run` → `run_batch`（Prefill / Decode 调度主循环）
+   - `python/sglang/srt/managers/tp_worker.py` → `python/sglang/srt/model_executor/model_runner.py`：`forward`（模型前向与采样）
+3. **精读 RadixAttention 核心 `python/sglang/srt/mem_cache/radix_cache.py`**：
+   - 重点看 4 个方法：`match_prefix`（最长前缀匹配复用 KV Cache）、`insert`（插入与节点分裂）、`evict`（LRU 驱逐叶子节点）、`inc_lock_ref` / `dec_lock_ref`（引用计数防误驱逐）。
+   - 验证：连续发两条共享长前缀的请求，在 `match_prefix` 断点观察第二次请求的 prefix 命中情况；顺手跑一个 `test/registered/unit/mem_cache/` 单测熟悉测试写法。
+
+### Day 2：Continuous Batching & Chunked Prefill
+- 细看 `python/sglang/srt/managers/scheduler.py`（`get_new_batch_prefill` / `update_running_batch`）与 `ScheduleBatch`，理解新请求如何动态插入运行中的 batch 以及长 prompt 分块预填充。
+
+### Day 3：KV Cache 显存池与 Attention Backend
+- 读 `ReqToTokenPool`、`TokenToKVPool`（`python/sglang/srt/mem_cache/`）与 `python/sglang/srt/layers/attention/`，理解分页显存分配和 FlashInfer 调度。
+
+### Day 4+：按兴趣选专题
+- Structured Output（FSM / XGrammar）、Speculative Decoding、PD 分离（Disaggregation）或 Rust Router（`rust/`）。
